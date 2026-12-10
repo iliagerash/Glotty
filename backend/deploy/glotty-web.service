@@ -1,0 +1,15 @@
+[Unit]
+Description=Glotty web app
+After=network.target glotty-api.service
+
+[Service]
+Type=simple
+User=webadmin
+WorkingDirectory=/home/webadmin/glotty/apps/web
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/npm run start -- --hostname 0.0.0.0 --port 3000
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

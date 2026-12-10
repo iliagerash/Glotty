@@ -1,8 +1,8 @@
 # Glotty AI-First Rebuild Plan
 
-Oct 19, 2026 · updated Oct 21, 2026 · @Illia Herashchenko
+Oct 19, 2026 · updated Oct 23, 2026 · @Illia Herashchenko
 
-Glotty is being rebuilt so that a measured LLM evaluator comes first, and nothing is built on top of it until it passes the §25 gates. Steps 0–1 are done; step 2 is being redone under **Workflow v2** (below): the evaluator is measured on native-corrected learner text, where every model tried so far falls well short (kimi-k2.6: accuracy 0.46 on the held-out anchor set), and a fine-tuned evaluator is being prepared.
+Glotty is being rebuilt so that a measured LLM evaluator comes first, and nothing is built on top of it until it passes the §25 gates. Steps 0–1 are done; step 2 was redone under **Workflow v2** (below). On native-corrected learner text, no LLM evaluator and no fine-tuned adapter reached the gates. A native-language-model minimal-pair rule did (2026-10-23): on held-out, 14/20 por/para and 9/34 preterite/imperfect errors caught with no false accusations. It is now the evaluator's detector, and LLMs only explain. Next: the backend moves to Python (FastAPI + Postgres), see **Backend split**.
 
 > **Superseded by Workflow v2 (2026-10-21).** Kept for the record: **No humans in the loop (decided 2026-10-20).** Two judge models from different families (OpenAI and Google) generate and label the gold set; gold is where both agree. Inter-judge agreement replaces inter-annotator agreement, judge disagreements become "uncertain" instead of going to an adjudicator, and native-corrected learner corpora replace the native-speaker check as the anchor to real Spanish. Every gate below is measured against that gold. This is a deliberate divergence from §24–§25, recorded in the concept check.
 
@@ -35,6 +35,7 @@ The LLM writes everything the learner reads and interprets everything the learne
 - **Raw evidence is immutable.** The `events` table is append-only, enforced by a trigger. Conclusions live in derived, versioned tables.
 - **Abstain rather than accuse.** A false "you're wrong" is the worst error (§23). An "incorrect" verdict below the confidence floor becomes an abstention (`uncertain`, set in code, never by the model), and unmapped codes become UNKNOWN.
 - **Policy lives in code.** Rules like the abstention threshold sit in post-processing, not in the prompt.
+- **Detection is measured, not judged (2026-10-23).** Whether a form is wrong is decided by native-language models scoring the form against its counterpart, with a frozen per-concept threshold. An LLM explains and codes a decided error; it does not decide it.
 
 ## Workflow v2 (decided 2026-10-21)
 
@@ -100,12 +101,12 @@ Long-running scripts are run by Illia, and every one shows progress (done/total,
 
 ```mermaid
 flowchart LR
-  S0["0. Remove fakes ✓"] --> S1["1. Model gateway ✓"] --> S2["2. Evaluator<br/>(measuring)"]
+  S0["0. Remove fakes ✓"] --> S1["1. Model gateway ✓"] --> S2["2. Evaluator ✓<br/>(native-LM rule)"]
   S2 --> G{{"§25 gates on<br/>held-out judge consensus"}}
-  G --> S3["3. Items + sync path"] --> S4["4. Conversation +<br/>async labels"] --> S5["5. Learner model"] --> S6["6. Policy"] --> S7["7. Session + insights"]
+  G --> S3["3. Items + sync path<br/>(in progress)"] --> S4["4. Conversation +<br/>async labels"] --> S5["5. Learner model"] --> S6["6. Policy"] --> S7["7. Session + insights"]
 ```
 
-Steps 0 and 1 are done, and step 2 is being measured. Steps 3–7 wait behind the evaluator gate, following the §49 dependency order.
+Steps 0 and 1 are done. Step 2 closed on 2026-10-23: the native-LM rule decides errors and an LLM explains them (Workflow v2, below). Step 3 (items and the sync path) started on 2026-10-24; steps 4–7 follow the §49 dependency order.
 
 ## Step details
 
@@ -429,17 +430,273 @@ kimi against the anchor (run once): accuracy 0.462, precision on INCORRECT 1.000
 
 **Generator quality.** The first generator prompt produced mislabelled items, meta-text leaking into responses ("…falta un acento en el nombre del pueblo") and repetitive topics. The new prompt fixes the structure: a kind plan, rotating topics, and a rationale that must name the correction. With llama-3.3-70b as the generator, about 15 of its 90 intended labels still look wrong. The gold pool was 116 items: those 90 plus 26 legacy items. On 2026-10-20 gpt-6-luna added 90 error-heavy items (206 in total) and labelled all of them.
 
+## Backend split: Next.js + FastAPI (decided 2026-10-23)
+
+The backend moves to Python. Language processing (spaCy), native-LM scoring (PyTorch), corpus and training tools already are Python, and the native-LM detector has to run in a long-lived process with models in memory. Hosting is Illia's server (16 vCPU, 32 GB RAM), which already runs FastAPI services with ML models and Postgres.
+
+**Why now.** The product app is still a skeleton: the layout, a home page, a better-auth route (to be removed), and a Drizzle schema with 4 migrations that never reached a deployed D1. The domain logic is in `src/lib` and `scripts`, so it is ported once, before steps 3–7 build on it.
+
+### Target shape
+
+```mermaid
+flowchart LR
+  B["Browser"] --> W["Next.js (web)<br/>UI"]
+  M["Mobile (later)"] -->|access token| A
+  W -->|access token| A["FastAPI (api)<br/>auth, domain, evaluator, CLI"]
+  A --> P[("Postgres")]
+  A --> D["Detector<br/>BETO + Qwen2.5-1.5B in memory"]
+  A --> L["LLM gateway<br/>OpenAI, Workers AI"]
+```
+
+| Part | Owns | Stack |
+|---|---|---|
+| `apps/web/` | Pages and UI, including the sign-in forms. Calls the API with the user's access token; no domain logic, no database access. | Next.js, the shared API client; no auth library |
+| `packages/api/` | The API client and types, generated from FastAPI's OpenAPI schema; shared by web and mobile | TypeScript, npm workspaces (`apps/*`, `packages/*`) |
+| `apps/mobile/` (later) | The mobile app: another client of the same API, with its own screens | React Native (Expo), the shared API client; refresh token in the device's secure storage; native Google and Apple sign-in, exchanged at `/v1/auth/oauth/{provider}/token` |
+| `backend/` (`glotty` package) | Everything else: events, items, evaluator, learner model, policy, sessions, insights; the pipeline as a CLI (`glotty …`) | Python 3.12, FastAPI, Pydantic v2, SQLAlchemy 2 + Alembic, psycopg, spaCy, PyTorch + transformers, OpenAI SDK, Typer, pytest, uv, Ruff |
+| Postgres | Schema `public`: domain tables, owned by the backend (SQLAlchemy models + Alembic). Schema `auth`: users, credentials and refresh tokens, also owned by the backend. One migration tool for everything. | One `glotty` database per environment |
+| `data/`, `prompts/` | Unchanged: language packs, taxonomy, anchors, corpora, prompts | Files in the repo, read by the backend |
+
+- **Environments:**
+  - *Development:* the API and the web app run on Illia's Mac, against a dev Postgres 17 on a local Ubuntu box (`DATABASE_URL` in `.env`).
+  - *Production and heavy ML runs:* the server (46.224.133.10), with its own database created by `backend/deploy/postgres-setup.sql`.
+- **Auth: built in the backend (decided 2026-10-23),** with Authlib, PyJWT and argon2. No auth library on the web or mobile side: both are clients of `/v1/auth/*`. The API never trusts a user id from the request body. Because auth is where small mistakes become holes, the design is fixed up front and each rule has a test:
+  - **Passwords:** hashed with argon2id (`argon2-cffi`). Rehashed when the parameters change. The same generic error for a wrong email and a wrong password. Rate limits per account and per IP.
+  - **Access tokens:** JWTs signed by the backend (PyJWT), valid for 15 minutes. They carry only the user id, an expiry and a token version; the API checks all three.
+  - **Refresh tokens:** random and opaque, stored only as a hash in `auth`, valid for 30 days.
+    - Every use rotates the token.
+    - A reused old token revokes the whole family: that indicates theft.
+    - Logout and a password change revoke them too.
+  - **Where tokens are kept:**
+    - *web:* the refresh token in an HttpOnly, Secure, SameSite=Strict cookie scoped to the refresh path; the access token in memory only;
+    - *mobile:* the refresh token in the device's secure storage.
+  - **Email verification and password reset:** single-use tokens, stored hashed, valid for a short time. Sent with **Resend** (its API; `RESEND_API_KEY` and the sender address in the environment).
+  - **Google and Apple sign-in, on web and mobile.** Both are OpenID Connect providers. A sign-in links a provider identity (`auth.identities`: provider, subject, user) to a Glotty user, and then ends like a password login: Glotty's own access and refresh tokens.
+    - *Web:* the authorization-code flow with PKCE, run by the backend with Authlib: `/v1/auth/oauth/{google|apple}/start` redirects to the provider, and the callback creates or links the user. The callback sets the refresh cookie and returns to the web app. Apple posts its callback as a form (`response_mode=form_post`), and its client secret is a short-lived JWT signed with the Apple key (ES256).
+    - *Mobile:* the native sign-in (Google Sign-In, `expo-apple-authentication`) returns an ID token. The app posts it to `/v1/auth/oauth/{provider}/token` with its nonce. The backend checks the signature against the provider's published keys, plus the audience (the app's own client ids), expiry and nonce.
+    - **Linking:** a provider identity joins an existing account by email only when the provider marks the email verified and the Glotty account's email is verified too. Otherwise it is a new account. Accounts may have no password.
+    - **Apple specifics:** the user's name comes only on the first sign-in (store it then), and the email may be a private relay address. The App Store requires in-app account deletion once an app allows sign-up: `DELETE /v1/auth/me` deletes the account and revokes Apple's token through Apple's revoke endpoint.
+    - **Setup (Illia):**
+      - *Google:* OAuth client ids for web, iOS and Android.
+      - *Apple:* a Services ID (web), the app's bundle id (mobile), a Sign in with Apple key (key id, team id, private key).
+
+      All of these go into the environment, never the repo.
+- **The append-only event log:** Postgres triggers replace the SQLite triggers. In addition, the API's database role has no UPDATE or DELETE grant on `events`.
+- **The detector:** a module of the API process, loaded once at startup (about 4 GB RAM, CPU). Scoring runs in a thread pool and never blocks the request loop.
+- **The LLM gateway:** a straight port. Same contract (tier → model ref, schema-validated output, no silent fallback), same `evaluator_version` recording.
+- **No Drizzle (decided 2026-10-23).** Each table has one owner, so nothing is synced between ORMs. The web app reaches its data, auth included, through the API and gets its types from the OpenAPI-generated client. The Drizzle schema is converted into the SQLAlchemy models and the first Alembic migration (phase 6); then `src/db`, `drizzle.config.ts`, `drizzle-orm` and `drizzle-kit` are deleted.
+- **Retired:** Cloudflare D1, Workers deploy and OpenNext, wrangler, Drizzle, the TypeScript `src/lib` and `scripts`, `@google/genai`. Workers AI stays reachable as an LLM provider over REST.
+- **Deferred, kept in the repo:** the LoRA notebook, `tools/lora`, `train:build` (Workflow v2 step 5 adapter). Not ported until an adapter is needed again.
+
+### Order of work
+
+Each phase ports code together with its tests. The TypeScript version is deleted once the Python one reproduces its results.
+
+1. **Skeleton:**
+   - `backend/` with uv, Ruff and pytest;
+   - config from the environment;
+   - the Postgres database and role;
+   - CI running the tests.
+2. **Language core:**
+   - language packs and taxonomy;
+   - concepts (feature-swap and word-swap);
+   - the conjugator and swap;
+   - spaCy morphology in-process, replacing the `annotate.py` subprocess;
+   - the gold file store;
+   - corpora (COWS-L2H) and the student split.
+
+   Ported tests: concepts, conjugate, store, metrics.
+3. **Detector:**
+   - minimal-pair building, as `lm:pairs` does now;
+   - scoring with BETO and Qwen2.5-1.5B;
+   - the frozen rule from `tools/lm-score/apply_rule.py`.
+
+   Exit: the dev and held-out pairs give the same scores as the cached files (within float tolerance) and the same flags.
+4. **LLM side:**
+   - gateway and governance;
+   - the evaluator, now meaning explanation and diagnosis code for a decided error, plus the response-level verdict;
+   - bench.
+
+   Ported tests: gateway, json, config, governance, postprocess.
+5. **Pipeline CLI:** `glotty anchor-import`, `errors-verify`, `taxonomy-draft` / `-review`, `train-codes`, `inject`, `bench`, `lm pairs` / `score`. Exit: re-running on the committed inputs gives the committed outputs.
+6. **Database and API:**
+   - the Drizzle schema becomes SQLAlchemy models and an Alembic baseline in schema `public` (the dev database starts empty, 2026-10-23), then Drizzle is deleted: events (append-only), concepts, edges, taxonomy codes, sessions, insight feedback, learner snapshots;
+   - the insight gate (ported test: gate);
+   - auth: the `auth` schema (users, credentials, identities, refresh tokens, one-time tokens), `/v1/auth/register`, `/login`, `/refresh`, `/logout`, `/me` (and its DELETE), email verification and password reset through Resend, and a dependency that resolves the user from the access token; a test for every rule in **Auth** above;
+   - first endpoints: health, `POST /v1/detect` (response + concept → flags with word, alternative, margin, rule version).
+7. **Web:**
+   - Next.js moves to `apps/web/`, with npm workspaces and `packages/api` (room for `apps/mobile/` later);
+   - sign-in, sign-up and sign-out pages on the API's auth endpoints, with Google and Apple sign-in (the backend's web flow); better-auth removed;
+   - D1 and wrangler removed;
+   - the generated API client;
+   - deploy on the server behind the existing reverse proxy.
+
+### Exit criteria
+
+- All 63 current tests are ported and pass under pytest.
+- The detector reproduces the step 5 numbers exactly on dev and held-out, without re-measuring held-out.
+- `glotty bench` reproduces the stored kimi-k2.6 dev numbers. Model output varies run to run, so within noise.
+- Sign-in works end to end, and an API call with a forged user id is rejected.
+- `events` rejects UPDATE and DELETE.
+- No TypeScript left outside `apps/` and `packages/`.
+
+### Open points
+
+- Port the deferred fine-tuning code too, or leave it in TypeScript and archive it? Proposed: archive.
+- How Next.js is deployed on the server (a Node process or a container) follows whatever the server already uses for its FastAPI services.
+
 ## Open decisions and next actions
 
-**Workflow v2 (from 2026-10-21).** The critical path is a fine-tuned evaluator measured on native-corrected learner text.
+**Workflow v2 (from 2026-10-21).** The critical path was a fine-tuned evaluator measured on native-corrected learner text. Since step 5 (2026-10-23), detection is the native-LM minimal-pair rule, and the next item is the backend split.
 
 - [x] Step 1 (2026-10-21): spaCy annotation of all 5,382 COWS-L2H essays (`tools/morph/annotate.py`); concepts as specs in the Spanish language pack, read by generic feature-swap and word-swap detectors; COWS-L2H behind a corpus adapter; students split 25/15/60 (held-out/dev/train), v1-tuned students kept out of held-out, v1 items not reused. Anchor sets (English L1, B1): `anchor-es-pret_imp` 44 errors + 44 correct, `anchor-es-por_para` 22 + 22 (held-out); `-dev` 50 + 50 and 36 + 36. Training pool (all levels and L1s): 482 aspect errors, 198 por/para errors, 450 correct each. The held-out por/para set is small: wide error bars.
 - [x] Step 2 (2026-10-21): taxonomy v2 approved, `data/taxonomy/es/v2-pret_imp.json` (ASP.01-ASP.05) and `v2-por_para.json` (PRP.01-PRP.07); the language pack names the version (`"taxonomy": "v2"`). gpt-6-luna drafted from real errors, a fresh Claude sub-agent reviewed (`review-v2-claude.md`), gpt-6-luna revised, Illia approved with three example fixes and PRP.07 (governed or fixed frame) added.
 - [x] Preference filter (2026-10-21): instructors sometimes correct acceptable forms. `npm run errors:verify` has gpt-6-luna judge every corrected error; a blind Claude audit of 90 verdicts (`data/verify/audit-claude.md`) found prompt v1 far too lenient on preterite/imperfect (58% agreement; 21 of 40 "acceptable" were real errors). Prompt v2 with per-concept rules in the language pack: 85% (pret_imp) and 80% (por_para) agreement. Applied: held-out anchors now `anchor-es-pret_imp` 34 errors + 54 correct, `anchor-es-por_para` 20 + 24; training pool 200 aspect and 105 por/para errors.
 - [x] Step 3 (2026-10-21): the 305 training errors coded against v2 by gpt-6-luna (`data/train/codes-es-v2.jsonl`).
 - [x] Step 4 (2026-10-21): 92,603 Tatoeba sentences (ManyThings export, CC BY) annotated; 700 swaps per concept judged and coded by gpt-6-luna in one call (`npm run inject`): preterite/imperfect 402 clear errors (232 still acceptable), por/para 627. Injected errors skew to ASP.02 and fixed phrases (*para favor* alone 60 of 223 PRP.07), so `train:build` uses them only to top up codes below 60, at most 3 per swapped phrase. Training set: 1,364 examples + 167 validation, one concept per example, about 508 tokens each.
-- [ ] Step 5: train (Kaggle), upload (Workers AI), measure on the screening anchors, report once on the held-out anchors; set the precision bar from the first measurement. Ready (2026-10-21): training running on Kaggle; the gateway calls an adapter with a `<model>+<adapter>` ref (native `/ai/run`, raw mode, the base model's chat template); `evaluate` and `bench` take a concept (`--concept pret_imp`), giving a fine-tuned model the v8-ft prompt and other models the long prompt focused on that concept, and scoring against `anchor-<lang>-<concept>[-dev]`. Open: the fine-tuned model was trained with constant confidences (0.95 errors, 0.9 correct), so the confidence floor says little about it; abstention for the adapter needs another signal (token log-probabilities, or agreement between two samples) if precision falls short.
-- [ ] Step 6: per-concept pipeline checklist.
+- [x] Step 5 (closed 2026-10-23): **the detector is the native-LM minimal-pair rule** (results below); LLMs explain and code decided errors; the fine-tuned adapter is deferred. Original scope: train (Kaggle), upload (Workers AI), measure on the screening anchors, report once on the held-out anchors; set the precision bar from the first measurement. Plumbing (2026-10-21): the gateway calls an adapter with a `<model>+<adapter>` ref (native `/ai/run`, raw mode, the base model's chat template; retries the 404s of a freshly uploaded adapter); `evaluate` and `bench` take a concept (`--concept pret_imp`), giving a fine-tuned model the v8-ft prompt and other models the long prompt focused on that concept, and scoring against `anchor-<lang>-<concept>[-dev]`; `tools/lora/export_adapter.py` turns a Kaggle checkpoint into the upload (float16, 134 MB).
+  - **Measured (2026-10-22), pret_imp dev anchors** (35 errors; "raw" = the model's verdict before the floor):
+
+    | Evaluator | Errors caught | False accusations | Precision |
+    |---|---|---|---|
+    | Adapter v1 (analysis before evaluation) | 1/24 | 1 | 0.50 |
+    | Adapter v2 (evaluation first) | 30/34 | 30 | 0.50 |
+    | kimi-k2.6, floor 0.9 | 4/35 | 0 | 1.00 |
+    | kimi-k2.6, raw ≥ 0.85 | 17/35 | 2 | ≈ 0.89 |
+
+    - v1 (train loss 0.16): every correct example's analysis began with one fixed sentence, so the model wrote that opening, and then "correct", for nearly every response.
+    - v2 (eval loss 0.15): decides at the first token without reasoning, then writes analyses that contradict the verdict. Unusable as feedback.
+    - Both adapters always give confidence 0.95, so the floor cannot help them.
+  - **por_para dev** (25 errors): kimi-k2.6 with floor 0.9 passes as is: 19/25 caught, 1 false accusation on an item the instructor did change, precision 0.95, uncertain 0.07, accuracy 0.91. Lowering its floor to 0.85 would add 1 catch and 4 false accusations.
+  - **Floor (decided 2026-10-22):** kept at 0.9 for both concepts. A wrong correction costs more than a missed one, and a below-floor flag still reaches the learner model as uncertain (weight ≈ 0.1). Adapter deferred: a v3 would need reasoning before the verdict, distilled from gpt-6-luna for every example (correct ones included), plus a confidence signal. That would cut cost and latency (≈ 680 input tokens vs ≈ 3,960); it would not improve quality.
+  - **Held-out, reported once (2026-10-22), kimi-k2.6, floor 0.9. Not to be iterated on (§24).**
+
+    | Concept | Errors caught | Abstained | Missed | False accusations | Precision | Uncertain |
+    |---|---|---|---|---|---|---|
+    | pret_imp (34 errors, 54 correct) | 1 | 10 | 23 | 1 | 0.50 | 0.125 |
+    | por_para (20 errors, 24 correct) | 9 | 7 | 4 | 2 | 0.82 | 0.18 |
+
+    Accuracy: pret_imp 0.65, por_para 0.83. No configuration passes the gates on held-out real learner essays.
+    - All three false accusations are debatable:
+      - *jugué básquetbol … cuando estaba una niña*: habitual childhood, arguably a real error the instructor left.
+      - *esperando por su caja*: the instructor did change it.
+      - *Por la día de la muerta*: kept, but *para* for an occasion is also natural.
+    - The reference itself is noisy. The two judges agreed only 80-85% in the audit, so precision measured on 2-11 flags cannot certify 0.95.
+    - pret_imp in free essays is close to undecidable without the writer's intent: the strong model confidently catches 1 error in 34. Glotty's own activities fix the meaning (e.g. translate this sentence; cloze with a described situation), so the anchor sets are harder than production. The next measurement should be on items shaped like Glotty's activities.
+  - **Native-LM minimal pairs (2026-10-23):** each target form is swapped for its counterpart (`npm run lm:pairs`), and native-text language models score both versions (`tools/lm-score/score.py`). The margin, log P(variant) − log P(original), says how strongly a native writer would have used the other form. No training, no API; small models on CPU.
+    - **Dev results.** Ranking quality (AUC, 0.5 = chance, 1.0 = perfect):
+
+      | Model | por_para | pret_imp |
+      |---|---|---|
+      | BETO (110M, Spanish) | 0.98 | 0.89 |
+      | Qwen2.5-1.5B | 0.97 | 0.89 |
+      | Qwen2.5-7B | 0.98 | 0.90 |
+      | XLM-R large | 0.99 | 0.76 |
+
+      Requiring Qwen2.5-1.5B and BETO to agree on the same word raises pret_imp to 0.92. The larger models add nothing at high precision.
+    - **Frozen rule** (`tools/lm-score/apply_rule.py`), fixed on dev before any held-out run, thresholds set away from the nearest false accusation:
+
+      | Concept | Rule | Dev: caught | False accusations |
+      |---|---|---|---|
+      | por_para | BETO margin ≥ 2.5 nats | 21/25 (right word 21/21) | 0 |
+      | pret_imp | Qwen2.5-1.5B and BETO agree on the same word, both ≥ 3.75 | 11/35 | 0 |
+
+      kimi-k2.6 with floor 0.9 caught 19/25 (por_para, 1 false accusation) and 4/35 (pret_imp).
+    - **Held-out, scored once with the frozen rule (2026-10-23):**
+
+      | Concept | Native-LM rule: caught | False accusations | kimi-k2.6, floor 0.9 |
+      |---|---|---|---|
+      | por_para | 14/20 (right word 14/14) | 0 | 9/20, 2 false accusations |
+      | pret_imp | 9/34 (right word 8/9) | 0 | 1/34, 1 false accusation |
+
+      - Precision is 1.00 on all 23 flags. With 0 false accusations in 23, the 95% lower bound is about 0.87 (rule of three), so precision ≥ 0.95 is likely but not yet proven at this size.
+      - Held-out recall matches dev (por_para 70% vs 84%, pret_imp 26% vs 31%): the rule did not overfit.
+      - It beats the LLM evaluator on both concepts. It needs no API, runs on CPU with 1.5B + 110M parameters, and its margin is a real confidence.
+- [ ] Backend split: Next.js frontend, FastAPI backend with Postgres on Illia's server (section **Backend split**). Next.
+  - Phase 1 (2026-10-23): skeleton in `backend/`:
+    - the package, with its ML dependencies optional;
+    - settings from `.env`, and the Postgres engine (plain `postgresql://` URLs accepted);
+    - `/health` (version and database status), and the `glotty info` / `glotty version` commands;
+    - 5 pytest tests, Ruff, and a CI workflow;
+    - the production database setup script.
+
+    The dev database answers. Still to do: install uv on the Mac; the CI's first run.
+  - Phase 2 (2026-10-23): the language core in Python:
+    - `glotty.language`, `glotty.taxonomy` and `glotty.progress`;
+    - `glotty.lang`: morphology, with spaCy now in-process; alignment, concepts, the conjugator and swap;
+    - `glotty.gold`: the store and metrics;
+    - `glotty.corpora`: COWS-L2H, the student split and candidates.
+
+    The TypeScript tests (concepts, conjugate, store, metrics) are ported: 31 pass under pytest.
+
+    **Parity** with the TypeScript code over the full corpus is exact:
+
+    | Check | Count |
+    |---|---|
+    | Essays | 2,794 |
+    | Labelled candidates | 24,444 |
+    | Conjugations (every verb lemma × tense × person × number) | 114,576 |
+    | Gold item ids and splits | 815 |
+
+    The Python pass is slower (98 s against 21 s, from the pure-Python alignment); fine offline. The TypeScript modules stay until the scripts that use them are ported (phase 5).
+  - Phase 3 (2026-10-23): the detector in Python:
+    - `glotty.detect` scores a response per concept: in-process spaCy, minimal pairs, the scorers, and the frozen rule `lm-rule/v1`. Both models are pinned to the measured revisions.
+    - `glotty detector check` reproduces the measurement.
+    - 37 tests pass.
+
+    **Exit check, run on the server (CPU, float32):**
+
+    | Check | Dev | Held-out |
+    |---|---|---|
+    | Pairs identical to the TypeScript files | 167/167 | 132/132 |
+    | Flag decisions identical | 167/167 | 132/132 |
+    | Errors caught, false accusations | por_para 21/25, 0; pret_imp 11/35, 0 | por_para 14/20, 0; pret_imp 9/34, 0 |
+
+    Margins match the cached scores to 0.0000, except Qwen on dev (largest difference 0.11 nats): part of that cache was first scored on the Mac's GPU in float16. No decision changed.
+
+    **Speed:** about 3 s per response on the server's CPU, mostly BETO's pseudo-log-likelihood. To reduce before the API serves it (phase 6): score only a window around the swapped word, ONNX, or batching.
+  - Phase 4 (2026-10-23): the LLM side in Python. Ported: gateway and model routing (`glotty.ai`), governance (`glotty.governance`), with their tests. New: the explainer (`glotty.explain`, `prompts/explainer/v1.md`) explains and codes a decided error; the evaluator's verdict comes from the detector (`glotty.evaluator`). Gateway retries 429 and 5xx with backoff.
+    **Explainer bench (2026-10-23):** `glotty explain bench`, 123 settled errors (dev anchor and pool; items whose wrong form occurs twice left out), codes against gpt-6-luna (one judge: provisional), explanations graded blind by gpt-6-luna.
+
+    | Model, prompt | Code = judge | Good / flawed / wrong | p50 / p95 s |
+    |---|---|---|---|
+    | kimi-k2.6#none, v1 | 110/123 (89%) | 81 / 42 / 0 | 4.7 / 16.1 |
+    | kimi-k2.6#none, v2 | 106/123 (86%) | 83 / 39 / 1 | 3.4 / 6.0 |
+    | gpt-oss-120b#low, v1 | 81/119 (68%) | 83 / 32 / 4 | 1.8 / 4.6 |
+
+    **Decided: the explainer is kimi-k2.6#none (the strong tier), prompt v2.** gpt-oss-120b codes por/para poorly (53%); deepseek-v4-flash was rate-limited on most calls and dropped; glm-5.3 ran out of tokens. v1 → v2 is within noise: 39 of 123 grades flip between the runs. Most "flawed" grades say an explanation overstates what the learner's form would mean; v2's rule against that did not remove it. The one "wrong" (*hablaban por ella* → *para*) disputes the correction itself, not the explanation. Not iterated further.
+  - Phase 5 (2026-10-23): the pipeline in the `glotty` CLI: `corpus prep` (CSV and in-process spaCy annotation), `anchors import`, `pool export`, `errors verify` (applying is now idempotent), `taxonomy draft`, `codes train` (`--check` re-codes a sample with the one judge), `lm pairs` / `score` / `rule`, `ai models` / `ping`. 75 tests pass.
+    **Exit check (run on a copy of `data/`):** every deterministic output is byte-identical to the committed file: `cowsl2h-input.jsonl` (5,382 essays), the four anchor sets after the cached verdicts (pret_imp was imported with `--per-kind` 50 for dev and 44 for held-out), `items.jsonl`, and the training pool (1,291 items). spaCy annotation identical on 40 of 40 essays. The judge prompts (verify, codes, taxonomy draft) render identically to the TypeScript versions.
+    Not ported, superseded: the synthetic-gold scripts (`gold:*`), the LLM-verdict bench, `taxonomy:review` (v1), and the adapter's training data (`train:build`, `inject`, `inject:prep`); the notebook and `tools/lora` stay as the record for a later adapter.
+  - Phase 6 (2026-10-23): database and API.
+    - **Schema:** SQLAlchemy models (`glotty.models`) and the Alembic baseline `0001` (`backend/migrations`): the Drizzle tables in `public` (ids are UUIDs, times timestamptz, lists text[], values jsonb) and `auth` (users, identities, refresh tokens, one-time tokens). Applied to the dev database. `glotty db seed` upserts the approved taxonomy codes (12, v2) and the concept graph (34 concepts, 34 edges).
+    - **Append-only events, and account deletion (decided 2026-10-23):** triggers reject UPDATE and TRUNCATE always, and DELETE except inside `public.erase_user_events(user)`, an owner-defined function that `DELETE /v1/auth/me` calls. Learners' events hold their own text, so deleting an account must be able to erase them. When the API role exists, it gets EXECUTE on that function and no UPDATE, DELETE or TRUNCATE on `events`. A user with events can't be deleted any other way (foreign key, RESTRICT).
+    - **Auth:** `/v1/auth/register`, `/login`, `/refresh`, `/logout`, `/me` (and DELETE), `/email/verify`, `/email/resend`, `/password/forgot`, `/password/reset`, `/password/change`, as designed above; Resend or console email (`GLOTTY_EMAIL_BACKEND`); in-process rate limits. Registering an existing email answers 409. 22 tests, one per rule.
+    - **`POST /v1/detect`:** signed-in users; flags with word, alternative, margins and rule version. Speed (server, 2026-10-24, `glotty detector speed`): 6.9 s per response for both concepts, mostly BETO's pseudo-log-likelihood, which grows with the square of the length. Batching BETO's masked rows across texts keeps the scores (`detector check` PASS on dev and held-out, 167/167 and 132/132 decisions identical) and is 2.9× faster on the Mac, but 7% slower on the server, so it is off by default. Acceptable for the asynchronous path; if requests need it faster, ONNX Runtime (same scores within float noise) is the next step, checked the same way.
+    - **Insight gate** ported (7 tests). Its phrasings are still keyed by the v1 codes.
+    - **Removed:** Drizzle (`src/db`, `drizzle.config.ts`, the D1 binding) and better-auth, which depended on it and is replaced by `/v1/auth`.
+    - 107 tests with Postgres (82 without, the rest skip); CI runs a Postgres 17 service.
+    - Google and Apple sign-in and the server database moved to phase 7.
+  - Phase 7 (2026-10-24, in progress): the web app.
+    - **Monorepo:** `apps/web` (Next.js), `packages/api` (npm workspaces). The API client is `openapi-fetch` typed from the backend's OpenAPI schema (`npm run api:generate`); it keeps the access token in memory, refreshes once on a 401, and takes a secure-storage hook for mobile.
+    - **Pages:** sign in, sign up, forgot and reset password, email verification, account (resend the link, sign out, change password, delete the account), and the detector to try by hand. Checked against the running API: CORS admits only the web origin, with credentials; the refresh cookie is HttpOnly, SameSite=Strict, path `/v1/auth`.
+    - **Removed:** OpenNext, wrangler, the D1 types, `.dev.vars`; the TypeScript insight gate (ported). No TypeScript is left outside `apps/` and `packages/`.
+    - **Deploy (decided 2026-10-24):** systemd services, like the server's other FastAPI services; by IP and port for now, no nginx and no domain: web `:3000`, API `:8100`. Plain HTTP, so `GLOTTY_COOKIE_SECURE=false` and no Google or Apple sign-in until a domain with HTTPS. `backend/deploy/deploy.sh`, the two units, and `server.env.example`. CI for the web app (typecheck, build).
+    - **Left:** the first deploy (database roles, the server's `.env`, the units), on hold (decided 2026-10-24: the server runs ML jobs only for now; the app runs on the Mac); Google and Apple sign-in once there is a domain.
+  - **Gemini dropped (decided 2026-10-23):** judge b is no longer used. Governance is one judge, judge a (OpenAI, `GLOTTY_GOVERNANCE_MODEL`); the Python port has no Gemini code or SDK. Reference codes from that judge are provisional: there is no second judge to agree with. Gold items Gemini wrote earlier stay as data.
+- [ ] **Product step 3: items and the sync path (started 2026-10-24).**
+  - **Items** (`glotty.items`, `data/items/<lang>/<concept>.jsonl`): a short Spanish passage whose context fixes the meaning, one blank, the key, one distractor and the code that choosing it reveals. pret_imp items are offered as a choice or typed from the infinitive (cloze); por_para as a choice. Constrained production and transforms wait for the async path (step 4): their correctness can't be keyed.
+  - **Generation** (`glotty items generate`): kimi-k2.6 drafts per code (`prompts/items/draft-v1.md`). An item is kept only if all three checks pass, and is discarded with its reason otherwise (`rejected-<concept>.jsonl`):
+    - structure: one blank, a one-word answer, a code of the concept, no giveaway in the context;
+    - morphology: spaCy reads the answer as a target form of the given verb; the distractor is made by code (the other word, or the conjugator's other aspect);
+    - the judge (gpt-6-luna, `prompts/items/check-v1.md`), shown both options without the key, must pick the key, find the passage natural and name the same code; it answers BOTH whenever a native could write either.
+
+    The detector is deliberately not a check: it is measured on the kept items, and filtering by it would make that measurement circular. Smoke run (2026-10-24, 25 pret_imp drafts): 8 kept; most rejections were the judge's BOTH on background and in-progress frames.
+  - **Sync verdict** (`glotty.items.check`, `key/v1`): key match, a forgiven missing accent with a note, then for a typed verb spaCy's reading (the keyed aspect in another person is correct for the concept). Anything else is unscored, never wrong. `glotty items speed`: p95 6 ms on 1,000 synthetic answers (Mac), against a 200 ms budget.
+  - **Database and API:** migration `0002` adds `items`, which the API role can only read; `glotty db seed` loads them as the owner and retires items dropped from the files. `GET /v1/items` returns items without their key; `POST /v1/items/{id}/answer` returns the verdict, then the key. Answers are not recorded as events yet (that needs sessions and policy fields). Web: `/practice`.
+  - **Measurement** (`glotty items measure`, run on the server): for each item, the rule decides on the blank written with the answer and with the distractor. That gives errors caught and false accusations on passages whose context fixes the meaning, to set against 26% pret_imp recall on held-out essays.
+  - **Left:** generate the full set (about 10 per code), measure on the server, then distinguishing probes and the diagnostic (see Step 3 above).
+- [ ] Step 6: per-concept pipeline checklist. Same recipe as step 5: define the concept's swap, build minimal pairs from its anchors, set the rule and threshold on dev, freeze it in code, report held-out once.
 
 **Workflow v1 (to 2026-10-20), kept for the record.** The critical path was the two-judge gold set.
 

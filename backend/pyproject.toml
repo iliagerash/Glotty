@@ -1,0 +1,77 @@
+[project]
+name = "glotty"
+version = "0.1.0"
+description = "Glotty backend: domain logic, evaluator, native-LM detector and pipeline CLI"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.120",
+    "uvicorn[standard]>=0.38",
+    "pydantic[email]>=2.12",
+    "pydantic-settings>=2.11",
+    "sqlalchemy>=2.0",
+    "psycopg[binary]>=3.2",
+    "alembic>=1.17",
+    "typer>=0.20",
+    "httpx>=0.28.1",
+    "openai>=3.37.0",
+    "argon2-cffi>=25.1.0",
+    "pyjwt>=2.15.1",
+]
+
+[project.optional-dependencies]
+# Language processing and the native-LM detector: heavy (PyTorch), so the API
+# skeleton and CI can run without them until the phases that need them.
+ml = [
+    "spacy>=3.8,<4",
+    "torch>=2.9",
+    "transformers>=4.57",
+    "sentencepiece>=0.2",
+    # The language pack's spaCy model (data/languages/es: es_core_news_lg), same version as tools/morph.
+    "es_core_news_lg @ https://github.com/explosion/spacy-models/releases/download/es_core_news_lg-3.8.0/es_core_news_lg-3.8.0-py3-none-any.whl",
+]
+
+[project.scripts]
+glotty = "glotty.cli:app"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4",
+    "ruff>=0.14",
+]
+
+# PyTorch's CPU-only build on Linux (the server has no GPU): the default PyPI build
+# bundles several GB of NVIDIA libraries. macOS uses the normal PyPI build.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/glotty"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["db: needs Postgres (TEST_DATABASE_URL); skipped without it"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+# Line length is the formatter's job; the few longer lines are data tables kept on one line.
+ignore = ["E501"]
+
+[tool.ruff.lint.flake8-bugbear]
+# Typer declares options as argument defaults.
+extend-immutable-calls = ["typer.Option", "typer.Argument"]

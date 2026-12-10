@@ -8,4 +8,4 @@ Ignore every other error (gender, accents, spelling, vocabulary, other grammar);
 
 {{CODES}}
 
-Reply with one JSON object: analysis (1-2 sentences), evaluation, confidence (0-1), concept_ids, error_span, correction, diagnosis_code, diagnosis_confidence, clarifying_question (always null), other_errors. Use null where a field does not apply.
+Reply with one JSON object, in this order: evaluation, error_span, correction, diagnosis_code, diagnosis_confidence, confidence (0-1), concept_ids, analysis (1-2 sentences), clarifying_question (always null), other_errors. Use null where a field does not apply.
